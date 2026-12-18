@@ -106,6 +106,9 @@ public class LifecycleActivity extends Activity {
         if (getIntent().getBooleanExtra("com.gesher.lifecycle.CHECK_ANDROID_DATA", false)) {
             checkAndroidDataCapacity();
         }
+        if (getIntent().getBooleanExtra("com.gesher.lifecycle.CHECK_ART_CACHE", false)) {
+            checkArtCache();
+        }
         if (getIntent().getBooleanExtra("com.gesher.lifecycle.CHECK_SYSTEM_LINKER", false)) {
             checkSystemLinker();
         }
@@ -233,6 +236,93 @@ public class LifecycleActivity extends Activity {
         if (!deleteDatabase("ancestor-fixture.db")) throw new AssertionError("Database cleanup failed");
         report("LifecycleActivity data ancestors verified: " + ancestors.size()
                 + " directories, win32 sqlite smoke only");
+    }
+
+    private void checkArtCache() {
+        System.loadLibrary("art_cache_probe");
+        try {
+            String cache = new File(getCodeCacheDir(), "gesher-art").getCanonicalPath() + "/";
+            int layers = 0;
+            java.util.List<String> mappings = java.nio.file.Files.readAllLines(
+                    java.nio.file.Path.of("/proc/self/maps"));
+            for (String line : mappings) {
+                String[] fields = line.split("\\s+", 6);
+                if (fields.length != 6 || !fields[5].endsWith("/libart.so")) continue;
+                // ADR 0086's real hook resolver consumes the pathname with
+                // sscanf %s. The path must fit that token, not just Java's
+                // six-field split that preserves spaces in the tail.
+                String[] resolverFields = line.split("\\s+");
+                if (resolverFields.length != 6 || !resolverFields[5].endsWith("/libart.so")) {
+                    report("ART cache resolver mapping diagnostic: " + line);
+                    throw new AssertionError("ART layer pathname is not a single resolver token");
+                }
+                String path = new File(fields[5]).getCanonicalPath();
+                if (!path.startsWith(cache)) {
+                    throw new AssertionError("ART layer is outside this app's private code cache");
+                }
+                if (!new File(path).isFile()) throw new AssertionError("ART layer has no backing file");
+                requireMappedInode(fields, path);
+                // The resolver opens the token it read, not its canonical
+                // form: that name itself must reach the same ELF file.
+                requireMappedInode(fields, fields[5]);
+                byte[] magic = new byte[4];
+                try (java.io.FileInputStream input = new java.io.FileInputStream(fields[5])) {
+                    if (input.read(magic) != 4 || magic[0] != 0x7f || magic[1] != 'E'
+                            || magic[2] != 'L' || magic[3] != 'F') {
+                        throw new AssertionError("ART layer pathname does not open its ELF file");
+                    }
+                }
+                layers++;
+            }
+            // The ELF loader may copy an app library into anonymous memory;
+            // its load is the trigger, not evidence of a named file mapping.
+            // The boot oat file is a real file mapping on the runtime volume.
+            int bootFiles = 0;
+            for (String line : mappings) {
+                String[] fields = line.split("\\s+", 6);
+                if (fields.length != 6 || !fields[5].endsWith("/boot-core-libart.oat")) continue;
+                if (!fields[5].startsWith("/") || fields[5].indexOf('\\') >= 0) {
+                    throw new AssertionError("Boot oat mapping is not named by a Linux path");
+                }
+                String path = new File(fields[5]).getCanonicalPath();
+                if (!new File(path).isFile()) throw new AssertionError("Boot oat mapping has no backing file");
+                requireMappedInode(fields, path);
+                bootFiles++;
+            }
+            if (bootFiles == 0) throw new AssertionError("The installed boot oat has no named mapping");
+            if (layers == 0) {
+                // Preserve the actual kernel-backed names on a failing installed run:
+                // the native load log alone does not establish visibility in maps.
+                int named = 0;
+                for (String line : mappings) {
+                    if (line.toLowerCase(java.util.Locale.ROOT).contains("libart")) {
+                        report("ART cache mapping diagnostic: " + line);
+                    }
+                    String[] fields = line.split("\\s+", 6);
+                    if (fields.length == 6 && named++ < 12) {
+                        report("ART cache named mapping sample: " + fields[5]);
+                    }
+                }
+                report("ART cache mapping counts: total=" + mappings.size() + " named=" + named);
+                throw new AssertionError("Loading an ELF did not map the ART layer");
+            }
+            report("LifecycleActivity private ART cache mapped and verified");
+        } catch (IOException failure) {
+            throw new AssertionError("Private ART cache unavailable", failure);
+        }
+    }
+
+    // A maps line's inode is the file's, as stat reports it; it is 0 when the
+    // mapping was not named by a path the process can stat.
+    private void requireMappedInode(String[] fields, String path) {
+        try {
+            long inode = Long.parseUnsignedLong(fields[4]);
+            if (inode == 0 || inode != Os.stat(path).st_ino) {
+                throw new AssertionError("Mapping inode does not match its file: " + fields[4] + " " + path);
+            }
+        } catch (ErrnoException failure) {
+            throw new AssertionError("Mapped file cannot be stat'ed: " + path, failure);
+        }
     }
 
     private void checkSystemLinker() {

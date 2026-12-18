@@ -3,6 +3,7 @@
 
 #include "storage_policy.h"
 #include <gesher/shared_storage_policy.h>
+#include <gesher/code_cache_alias.h>
 
 #include <ctype.h>
 #include <errno.h>
@@ -871,6 +872,33 @@ void InitializeExternalStoragePolicy() { (void)Identity(); }
 std::wstring ExternalStorageDataRoot() {
   const ProcessIdentity& identity = Identity();
   return identity.package.empty() ? EnvDirToWindows(getenv("ANDROID_DATA")) : identity.data_root;
+}
+
+std::wstring ExternalStorageAppDataDirectory() {
+  const ProcessIdentity& identity = Identity();
+  if (identity.package.empty() || identity.data_root.empty()) return {};
+  return identity.data_root + L"\\data\\" + Widen(identity.package.c_str());
+}
+
+std::string ProtectedAppDataDirectory() {
+  const ProcessIdentity& identity = Identity();
+  // dalvikvm freezes the identity before configuring the protected runtime.
+  // Check the route here, not at the time of that snapshot.
+  if (identity.package.empty() || identity.data_root.empty() ||
+      !usb_storage::ProtectedRuntimeEnabled()) return {};
+  return LinuxPath(identity.data_root.c_str()) + "/data/" + identity.package;
+}
+
+bool CodeCacheAliasTarget(const char* path, std::string* target) {
+  // Every MapPath comes here: decide on the name before the identity.
+  if (path == nullptr || !code_cache_alias::Named(path)) return false;
+  const std::string data = ProtectedAppDataDirectory();
+  return !data.empty() && code_cache_alias::Resolve(path, data + "/code_cache", target);
+}
+
+bool CodeCacheAliasName(const std::string& guest, std::string* alias) {
+  const std::string data = ProtectedAppDataDirectory();
+  return !data.empty() && code_cache_alias::Name(guest, data + "/code_cache", alias);
 }
 
 const std::wstring& ExternalStorageMediaNtRoot() { return Identity().media_nt_root; }

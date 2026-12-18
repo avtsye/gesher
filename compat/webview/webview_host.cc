@@ -103,6 +103,7 @@ bool g_cleanup_queued = false;
 bool g_shutdown_ok = false;
 bool g_thread_ready = false;
 bool g_owner_cleanup_ok = false;  // only the WebView STA writes this
+bool g_retired_service_cleanup_ok = true;  // failures survive a later service replacement
 ATOM g_task_class = 0, g_container_class = 0, g_parking_class = 0;
 bool (*g_thread_exit)() = nullptr;
 
@@ -542,6 +543,8 @@ struct Host::Impl : std::enable_shared_from_this<Host::Impl> {
   bool failed = false;
   bool destroyed = false;
   bool closing = false;
+  // Its browser process exited (ProcessFailed): its CoreWebView2 no longer works.
+  bool browser_exited = false;
   std::vector<std::function<void(Impl*)>> pending;  // until ready
 
   Settings settings;
@@ -1977,13 +1980,48 @@ bool AddHandlers(const std::shared_ptr<Impl>& shared) {
                         COREWEBVIEW2_PROCESS_FAILED_KIND kind =
                             COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED;
                         args->get_ProcessFailedKind(&kind);
+                        // Why, when the runtime says (ICoreWebView2ProcessFailedEventArgs2):
+                        // its reason (COREWEBVIEW2_PROCESS_FAILED_REASON: crashed, terminated,
+                        // launch failed, out of memory...), the exit code (an NTSTATUS such as
+                        // 0xc0000022 when the sandbox denied it) and which process it was.
+                        std::wstring detail;
+                        Com<ICoreWebView2ProcessFailedEventArgs2> failed;
+                        if (SUCCEEDED(args->QueryInterface(IID_ICoreWebView2ProcessFailedEventArgs2,
+                                                           reinterpret_cast<void**>(failed.Put()))) &&
+                            failed) {
+                          COREWEBVIEW2_PROCESS_FAILED_REASON reason =
+                              COREWEBVIEW2_PROCESS_FAILED_REASON_UNEXPECTED;
+                          int exit_code = 0;
+                          CoString description;
+                          if (SUCCEEDED(failed->get_Reason(&reason)))
+                            detail += L"reason=" + std::to_wstring(static_cast<int>(reason));
+                          if (SUCCEEDED(failed->get_ExitCode(&exit_code)))
+                            detail += (detail.empty() ? L"" : L" ") + std::wstring(L"exit=") +
+                                      Hex(static_cast<HRESULT>(exit_code));
+                          if (SUCCEEDED(failed->get_ProcessDescription(description.Put())) &&
+                              !description.str().empty())
+                            detail += (detail.empty() ? L"" : L" ") + std::wstring(L"process=") +
+                                      description.str();
+                        }
+                        // The browser process ended with this environment: a WebView the app
+                        // creates from now on (after handling onRenderProcessGone) needs a
+                        // new environment, as WebView2's own samples recreate it after a
+                        // browser exit. Gesher itself recreates no WebView of the app's.
+                        if (kind == COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED) {
+                          impl->browser_exited = true;
+                          if (g_env_state == EnvState::kReady && impl->env.get() == g_env.get()) {
+                            g_env.Reset();
+                            g_env_state = EnvState::kNone;
+                            g_env_error = S_OK;
+                          }
+                        }
                         impl->auth_ready = false;
                         impl->auth_setup_pending = false;
                         impl->listener->OnNetworkEvent(L"auth-unavailable", L"{\"reason\":\"process-failed\"}");
                         impl->network_capture = false;
                         impl->network_navigations.clear();
                         impl->listener->OnNetworkEvent(L"clear", L"{}");
-                        impl->Report(kProcessFailed, 0, static_cast<int32_t>(kind));
+                        impl->Report(kProcessFailed, 0, static_cast<int32_t>(kind), detail);
                         return S_OK;
                       })
           .get(),
@@ -2556,11 +2594,24 @@ void Start(const std::shared_ptr<Impl>& impl) {
 // Calls fn with a CoreWebView2 of the process (a WebView's, or the hidden
 // service host's), or null when WebView2 is unavailable. The WebView thread.
 void WithCoreWebView(std::function<void(ICoreWebView2*)> fn) {
+  // Not a WebView whose browser process exited (one the app keeps after handling it).
   for (Impl* impl : g_live) {
-    if (impl->ready && impl->webview) {
+    if (impl->ready && impl->webview && !impl->browser_exited) {
       fn(impl->webview.get());
       return;
     }
+  }
+  // The hidden host's browser process exited too: retire it as TryShutdown does
+  // (here, outside its own ProcessFailed callback), so that a new one is created
+  // in a new environment instead of answering cookie and storage calls dead.
+  if (g_service && g_service->browser_exited && (g_service->ready || g_service->failed) &&
+      g_service->bridge_acknowledgments.empty()) {
+    g_service->closing = true;
+    g_service->bridge_guarded = false;
+    CancelBridgeRequests(g_service.get());
+    const bool cleaned = FinishDestroy(g_service);
+    g_retired_service_cleanup_ok = g_retired_service_cleanup_ok && cleaned;
+    g_service.reset();
   }
   if (!g_service) {
     g_service = std::make_shared<Impl>();
@@ -2743,7 +2794,7 @@ void TryShutdown() {
   }
   g_env.Reset();
   g_global_callback = nullptr;
-  g_owner_cleanup_ok = ok;
+  g_owner_cleanup_ok = ok && g_retired_service_cleanup_ok;
   PostQuitMessage(0);
 }
 

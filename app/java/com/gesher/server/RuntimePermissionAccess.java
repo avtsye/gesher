@@ -49,7 +49,7 @@ final class RuntimePermissionAccess {
                     && (info.protectionLevel & PermissionInfo.PROTECTION_MASK_BASE)
                             == PermissionInfo.PROTECTION_DANGEROUS;
             boolean editable = runtime && pm.permissions().canChangeInSettingsForHost(pkg, name);
-            boolean granted = pm.permissions().checkPermission(packageName, name)
+            boolean granted = pm.permissions().checkPermission(packageName, name, "default:0", 0)
                     == PackageManager.PERMISSION_GRANTED;
             String group = RuntimePermissionGroups.group(info);
             rows.add("permission\t" + encoded(name) + "\t" + encoded(group == null ? "" : group)
@@ -82,7 +82,7 @@ final class RuntimePermissionAccess {
             throw new IllegalStateException("This permission cannot be changed in Settings");
         }
         pm.permissions().setRuntimePermissionForHost(pkg, permission, allow);
-        boolean granted = pm.permissions().checkPermission(packageName, permission)
+        boolean granted = pm.permissions().checkPermission(packageName, permission, "default:0", 0)
                 == PackageManager.PERMISSION_GRANTED;
         return "permission\t" + encoded(permission) + "\t"
                 + (granted ? "granted" : "denied") + "\t" + (allow == granted ? "ok" : "changed");

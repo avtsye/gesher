@@ -26,6 +26,10 @@ foreach ($name in 'RuntimePermissionPanel','RuntimePermissionList','SwitchPanel'
 
 $accessPath = Join-Path (Split-Path $PanelPath) 'gesher-panel-access.ps1'
 . $accessPath
+$hebrewCamera = Get-PanelRuntimePermissionLabel 'android.permission.CAMERA' $true
+$englishCamera = Get-PanelRuntimePermissionLabel 'android.permission.CAMERA' $false
+Assert-Runtime ($hebrewCamera -eq 'מצלמה' -and $englishCamera -eq 'Camera') 'Known permissions must have readable Hebrew and English labels'
+Assert-Runtime ((Get-PanelRuntimePermissionGroupLabel 'android.permission-group.LOCATION' $true) -eq 'מיקום') 'Permission groups must have localized labels'
 $name = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes('android.permission.CAMERA'))
 $group = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes('android.permission-group.CAMERA'))
 $rows = @(

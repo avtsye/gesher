@@ -272,14 +272,14 @@ function Show-ModernConfirmDialog {
                             if ($item.Group -and $item.Group -cne $lastGroup) {
                                 $lastGroup = [string]$item.Group
                                 $heading = [System.Windows.Controls.TextBlock]::new()
-                                $heading.Text = (($lastGroup -split '\.')[-1] -replace '_',' ')
+                                $heading.Text = Get-PanelRuntimePermissionGroupLabel $lastGroup ($flowDirection.ToString() -eq 'RightToLeft')
                                 $heading.FontSize = 12
                                 $heading.FontWeight = [System.Windows.FontWeights]::SemiBold
                                 $heading.Foreground = [System.Windows.Media.Brushes]::SlateGray
                                 $heading.Margin = [System.Windows.Thickness]::new(0,9,0,2)
                                 $runtimeList.Children.Add($heading) | Out-Null
                             }
-                            $label = (($item.Permission -split '\.')[-1] -replace '_',' ')
+                            $label = Get-PanelRuntimePermissionLabel $item.Permission ($flowDirection.ToString() -eq 'RightToLeft')
                             if ($item.Editable) {
                                 $box = [System.Windows.Controls.CheckBox]::new()
                                 $box.Content = $label

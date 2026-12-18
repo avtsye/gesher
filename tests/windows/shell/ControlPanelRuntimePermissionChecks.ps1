@@ -44,7 +44,7 @@ Assert-Runtime (-not $parsed[1].Editable -and $parsed[1].Granted) 'Read-only per
 Assert-Runtime (@(ConvertFrom-RuntimePermissionsOutput @('permission`tbad`tbad`tunknown`teditable`t0')).Count -eq 0) 'Malformed rows must be ignored'
 $setPermission = [PSCustomObject]@{ ExitCode = 0; Lines = @("permission`t$name`tgranted`tok") }
 Assert-Runtime ((Read-SetRuntimePermissionResult $setPermission 'android.permission.CAMERA') -eq $true) 'A confirmed grant must be reported as granted'
-$denyPermission = [PSCustomObject]@{ ExitCode = 0; Lines = @("permission`t$name` tdenied`tok" -replace "`t ", "`t") }
+$denyPermission = [PSCustomObject]@{ ExitCode = 0; Lines = @("permission`t$name`tdenied`tok") }
 Assert-Runtime ((Read-SetRuntimePermissionResult $denyPermission 'android.permission.CAMERA') -eq $false) 'A confirmed denial must be reported as denied'
 $notApplied = [PSCustomObject]@{ ExitCode = 0; Lines = @("permission`t$name`tdenied`tchanged") }
 Assert-Runtime ($null -eq (Read-SetRuntimePermissionResult $notApplied 'android.permission.CAMERA')) 'A change that did not reach the requested state must be treated as failure'

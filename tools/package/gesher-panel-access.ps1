@@ -31,11 +31,46 @@ function ConvertFrom-SpecialAccessOutput([string[]] $lines) {
     return $switches.ToArray()
 }
 
+# Runtime-permission rows use base64 for names/groups so tabs and Unicode cannot
+# corrupt the host protocol. Read-only entries never become interactive switches.
+function ConvertFrom-RuntimePermissionsOutput([string[]] $lines) {
+    $items = [Collections.Generic.List[object]]::new()
+    foreach ($line in $lines) {
+        if ($line -cmatch '^permission\t([A-Za-z0-9+/=]+)\t([A-Za-z0-9+/=]*)\t(granted|denied)\t(editable|readonly)\t([0-9]+)$') {
+            try {
+                $name = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($Matches[1]))
+                $group = if ($Matches[2]) { [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($Matches[2])) } else { '' }
+                $items.Add([PSCustomObject]@{
+                    Permission = $name; Group = $group; Granted = ($Matches[3] -eq 'granted')
+                    Editable = ($Matches[4] -eq 'editable'); Flags = [int]$Matches[5]
+                })
+            } catch { Write-PanelLog "runtime permissions: invalid encoded row" }
+        }
+    }
+    return $items.ToArray()
+}
+function Read-AppRuntimePermissionsResult($result) {
+    if ($null -eq $result -or $result.ExitCode -ne 0) { return $null }
+    return ,@(ConvertFrom-RuntimePermissionsOutput $result.Lines)
+}
+function Read-SetRuntimePermissionResult($result, [string] $permission) {
+    if ($null -eq $result -or $result.ExitCode -ne 0) { return $null }
+    foreach ($line in $result.Lines) {
+        if ($line -cmatch '^permission\t([A-Za-z0-9+/=]+)\t(granted|denied)\t(ok|changed)$') {
+            try {
+                $name = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($Matches[1]))
+                if ($name -ceq $permission) { return ($Matches[2] -eq 'granted') }
+            } catch { }
+        }
+    }
+    return $null
+}
+
 # Runs gesher-app special-access in its own process (the script ends with exit), hidden;
 # the device authenticates it as the host shell. Returns its exit code and output lines.
 # Runs in a background runspace for the dialog (Start-PanelSpecialAccess): never on the UI thread.
 function Invoke-PanelSpecialAccess([string[]] $arguments,
-        [ValidateSet('special-access', 'device-admin', 'settings-shown', 'settings-closed')] [string] $command = 'special-access') {
+        [ValidateSet('special-access', 'runtime-permissions', 'device-admin', 'settings-shown', 'settings-closed')] [string] $command = 'special-access') {
     $appScript = Join-Path $here 'gesher-app.ps1'
     $system = [Environment]::GetFolderPath('System')
     $info = [System.Diagnostics.ProcessStartInfo]::new((Join-Path $system 'WindowsPowerShell\v1.0\powershell.exe'))

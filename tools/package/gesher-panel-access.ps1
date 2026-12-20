@@ -56,7 +56,7 @@ function Read-AppRuntimePermissionsResult($result) {
 function Read-SetRuntimePermissionResult($result, [string] $permission) {
     if ($null -eq $result -or $result.ExitCode -ne 0) { return $null }
     foreach ($line in $result.Lines) {
-        if ($line -cmatch '^permission\t([A-Za-z0-9+/=]+)\t(granted|denied)\tok {
+        if ($line -cmatch '^permission\t([A-Za-z0-9+/=]+)\t(granted|denied)\tok$') {
             try {
                 $name = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($Matches[1]))
                 if ($name -ceq $permission) { return ($Matches[2] -eq 'granted') }
@@ -247,15 +247,6 @@ function Get-AppSpecialAccess([string] $pkg) {
 function Set-AppSpecialAccess([string] $pkg, [string] $op, [bool] $allow) {
     if (-not (Test-PanelPackageName $pkg) -or -not (Test-PanelSpecialAccessOp $op)) { return $null }
     return Read-SetSpecialAccessResult (Invoke-PanelSpecialAccess @($pkg, $op, $(if ($allow) { 'allow' } else { 'deny' }))) $op
-}
-) {
-            try {
-                $name = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($Matches[1]))
-                if ($name -ceq $permission) { return ($Matches[2] -eq 'granted') }
-            } catch { }
-        }
-    }
-    return $null
 }
 
 function Get-PanelRuntimePermissionLabel([string] $permission, [bool] $hebrew) {

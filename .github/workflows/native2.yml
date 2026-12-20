@@ -40,6 +40,9 @@ concurrency:
 
 jobs:
   native2:
+    # Canonical runs and explicit manual fork diagnostics only. A fork PR must
+    # not try to mint the separately authenticated manual-diagnostic evidence.
+    if: ${{ github.repository == 'gesher-runtime/gesher' || github.event_name == 'workflow_dispatch' }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4

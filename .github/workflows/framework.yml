@@ -501,6 +501,15 @@ jobs:
 
       # gesher-app's driver and its test APK compile against the framework's
       # classes, so they are built here, next to them.
+      - name: Prepare linker for the isolated installed APK probe
+        run: |
+          if [[ "${{ runner.environment }}" != self-hosted ]] && ! command -v ld.lld >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends lld
+          fi
+          command -v clang
+          command -v ld.lld
+
       - name: Build gesher-app and lifecycle.apk
         env:
           # Retain this exact build dependency for the framework host contracts.

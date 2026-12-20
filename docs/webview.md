@@ -578,6 +578,28 @@ same (`Check: not WebView2Installed`, `DownloadTemporaryFile` of the
 bootstrapper, `/silent /install`, per user without elevation). Without a
 runtime, WebViews stay empty and gesher-app logs why; apps do not crash.
 
+**A failed WebView2 process.** `ProcessFailed` reaches the app as
+`WebViewClient.onRenderProcessGone` (`didCrash()` true). The log line names the
+failure kind and, where the runtime gives them
+(`ICoreWebView2ProcessFailedEventArgs2`), its reason, exit code and process, for
+example `WebView2's process failed (kind 0) [reason=3 exit=0xc0000005
+process=...]; the app did not handle it`. After a browser process exit the
+native side drops the dead shared environment, and the hidden host that answers
+`CookieManager`/`WebStorage` calls without a live WebView is replaced on its
+next use, so an app that handles the failure (returns true) and creates a new
+WebView gets a working one. When the app does not handle a browser exit (kind 0)
+or a renderer exit (kind 1), Android ends the app's process; Gesher raises
+`WebViewProcessFailure` through the main Looper, so the process ends through
+its ordinary uncaught-failure path (exit 1). A WebView on another Looper throws
+it on the main thread, ahead of its queued messages (a throw on its own thread
+would end only that thread: Gesher's default uncaught-exception handler logs,
+unlike Android's). Other kinds (an unresponsive renderer, a frame's, utility or
+GPU process) are only logged. Gesher does not reload the page, recreate the
+WebView or replay a request. The desktop crash notice may offer to start the
+whole app again, only after the user explicitly agrees and only as a new launch,
+for installed apps through the device's authority (maintainer decision,
+[app-crash-notices.md](app-crash-notices.md)).
+
 The user data folder is the app's `app_webview` directory (as Android's
 WebView), under the package's data directory, so each app has its own
 cookies, cache and storage. A process that calls
@@ -631,6 +653,33 @@ drawing in a window that is covered or off the desktop;
   WIC; `PrintWindow(PW_RENDERFULLCONTENT)` of the window showing the WebView
   at its bounds over the window's own red; a page served from
   `https://gesher-file.example/` by a deferred `WebResourceRequested`.
+- **Process failures** (`tests/native/webview_process_failure_test.cc`, built
+  by `probes/webview` as `webview_process_failure_test.exe`; run by
+  webview.yml's probe job and `37-webview.ps1`, on the installed runtime, with
+  an isolated user-data folder and no mocks): the production `Host` loads local
+  HTML and runs JavaScript, then DevTools `Page.crash` must give its renderer
+  `kProcessFailed` (exactly one, kind 1, no kind 0) and `Browser.crash` its
+  browser `kProcessFailed` (kind 0 must be seen; other kinds may accompany it).
+  The failed Host stays alive for a bounded 4 second observation window with its
+  messages pumped: no ready, page, source, content, DOM or title event may
+  follow the failure (Gesher replays nothing); this window is a negative
+  observation, not a delay that hides a failing operation. In the browser phase
+  one global cookie read then runs while the failed visible Host is still alive
+  and must succeed, which covers the live-host selection that skips a WebView
+  whose browser process exited and replaces the dead hidden service host. The
+  test then destroys and recreates hosts itself, as an app that handled the
+  failure does; a new host after the browser's death must be ready and run
+  JavaScript with no `ShutdownIdle` in between, and the replacement hidden
+  service host must still work with no visible host. The process events are the
+  assertions (the crash commands may not complete; their completion is printed
+  also when the event is missing); a missing runtime, an unsupported command or a
+  missing event fails. The APK cases (`ProcessFailureActivity`,
+  `tests/windows/webview/ProcessFailure.ps1`) cover the app's callback, the typed
+  whole-app failure (renderer: kind 1; a browser crash may report the renderer
+  first, so that case accepts kind 0 or 1 and only the native probe asserts kind
+  0), and a new WebView plus cookie operations through the hidden service after it
+  was destroyed. They do not by themselves prove that nothing is replayed: the
+  view is destroyed inside the callback.
 - **webapp.apk** (`tests/apps/webapp`, built by webview.yml from the
   framework job's artifacts; `tests/windows/tracks/37-webview.ps1`), in a
   single process and on the Gesher device: see the script's header and

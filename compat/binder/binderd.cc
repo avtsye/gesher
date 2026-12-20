@@ -61,6 +61,7 @@
 #include "../posix/src/binder_wire.h"
 #include "../posix/include/gesher/windows_process_identity.h"
 #include "../posix/include/gesher/audio_device_state.h"
+#include "../posix/include/gesher/filesystem_capacity.h"
 #include "../framework/app_container.h"
 #include "../posix/src/binder_file_descriptions.h"
 #include "../posix/src/binder_sg.h"
@@ -382,13 +383,23 @@ bool LiveBroker(const peer::Registry::Lease& process) {
   return g_peer_registry && g_peer_registry->Live(process);
 }
 std::mutex g_loopback_admission_mutex;
-std::map<std::array<uint8_t, 16>, unsigned> g_loopback_applications;
+using LaneKey = std::pair<std::array<uint8_t, 16>, bool>;  // installation, local IPC
+std::map<LaneKey, unsigned> g_loopback_applications;
 std::atomic<unsigned> g_loopback_queries{0};
 struct LoopbackApplicationLane {
-  explicit LoopbackApplicationLane(const std::array<uint8_t, 16>& owner) : installation(owner) {
+  LoopbackApplicationLane(const std::array<uint8_t, 16>& owner, bool local) : installation(owner, local) {
     std::lock_guard lock(g_loopback_admission_mutex);
     const auto found = g_loopback_applications.find(installation);
-    if (found != g_loopback_applications.end() && found->second >= 32) return;
+    const unsigned limit = local ? gesher::loopback_relay::kLocalEndpointLimit
+                                 : gesher::loopback_relay::kNetworkEndpointLimit;
+    if (found != g_loopback_applications.end() && found->second >= limit) {
+      // Name the full lane so a service log shows why a socket was refused
+      // (#877). ReportFull writes at most one line a minute for each limit.
+      using gesher::loopback_relay::Full;
+      gesher::loopback_relay::ReportFull(local ? Full::kLocalSessions : Full::kNetworkSessions,
+                                         found->second, limit);
+      return;
+    }
     ++g_loopback_applications[installation];
     admitted = true;
   }
@@ -397,7 +408,7 @@ struct LoopbackApplicationLane {
     std::lock_guard lock(g_loopback_admission_mutex);
     if (--g_loopback_applications[installation] == 0) g_loopback_applications.erase(installation);
   }
-  std::array<uint8_t, 16> installation;
+  LaneKey installation;
   bool admitted = false;
 };
 #ifdef GESHER_PROTECTED_BINDER
@@ -2516,30 +2527,76 @@ void ServeDataAncestor(HANDLE pipe, In in) {
   if (WriteMessage(pipe, reply)) WaitRecordClient(pipe, false);
 }
 
+// The volume capacity of the profile's Android data directory (#844). When it
+// cannot be read, the private diagnostic log says why. Each distinct (phase,
+// Win32 error) is recorded once per binderd: a capacity that never answers
+// would otherwise spend two of the log's 64 records on every app start and
+// starve unrelated diagnostics.
+std::mutex g_android_data_capacity_records_lock;
+std::set<std::pair<std::string_view, DWORD>> g_android_data_capacity_records;
+void RecordAndroidDataCapacityFailure(const char* phase, DWORD status) {
+  {
+    std::lock_guard lock(g_android_data_capacity_records_lock);
+    if (g_android_data_capacity_records.size() >= 16 ||
+        !g_android_data_capacity_records.emplace(std::string_view(phase), status).second) return;
+  }
+  RecordPrivateResourceFailure(phase, status);
+}
+
+// Query the data directory's own handle (#851), which needs neither its drive
+// root nor a DOS volume name, then by path as before. Only when neither answers
+// are both Win32 errors recorded. An unset directory is not recorded: the log
+// is kept under it. 0 or a positive errno.
+int AndroidDataCapacity(const wchar_t* path, gesher::rooted_storage_wire::Filesystem* capacity) {
+  if (path == nullptr || *path == L'\0') return ENOENT;
+  DWORD held_error = 0;
+  HANDLE directory = CreateFileW(path, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                                 OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+  if (directory == INVALID_HANDLE_VALUE) {
+    held_error = GetLastError();
+  } else {
+    gesher::rooted_storage_wire::Filesystem held{};
+    const int error = gesher::QueryFilesystemCapacity(directory, &held, &held_error);
+    CloseHandle(directory);
+    if (error == 0) {
+      *capacity = held;
+      return 0;
+    }
+  }
+  ULARGE_INTEGER available{}, total{}, free{};
+  if (GetDiskFreeSpaceExW(path, &available, &total, &free)) {
+    *capacity = {available.QuadPart, total.QuadPart, free.QuadPart};
+    return 0;
+  }
+  const DWORD path_error = GetLastError();
+  RecordAndroidDataCapacityFailure("android-data-capacity-handle", held_error);
+  RecordAndroidDataCapacityFailure("android-data-capacity-path", path_error);
+  return EIO;
+}
+
 void ServeAndroidDataCapacity(HANDLE pipe, In in) {
   uint32_t version = 0;
-  if (!in.Get(&version) || version != wire::kVersion || in.p != in.end) return;
+  if (!in.Get(&version) || version != wire::kVersion || in.p != in.end) return FinishRecordReply(pipe, EINVAL);
+  // A refused peer gets an answer, as ServeDataAncestor's does, not a closed pipe.
   const auto guest = AuthenticateBroker(pipe);
-  if (!guest || (guest->role != peer::Role::kApplication && guest->role != peer::Role::kSystemServer) ||
-      guest->generation.principal.container.size == 0) return;
+  if (!guest) return FinishRecordReply(pipe, EACCES);
+  if ((guest->role != peer::Role::kApplication && guest->role != peer::Role::kSystemServer) ||
+      guest->generation.principal.container.size == 0) {
+    RecordAndroidDataCapacityFailure("android-data-capacity-peer", ERROR_ACCESS_DENIED);
+    return FinishRecordReply(pipe, EACCES);
+  }
 
   // The trusted launcher converts the active profile's Android data directory
   // before device startup. No guest input selects a directory or gets a handle.
-  const wchar_t* path = _wgetenv(L"GESHER_ANDROID_DATA_HOST_PATH");
-  ULARGE_INTEGER available{}, total{}, free{};
-  int32_t status = 0;
-  if (path == nullptr || *path == L'\0') {
-    status = -ENOENT;
-  } else if (!GetDiskFreeSpaceExW(path, &available, &total, &free)) {
-    status = -EIO;
-  }
+  gesher::rooted_storage_wire::Filesystem capacity{};
+  const int error = AndroidDataCapacity(_wgetenv(L"GESHER_ANDROID_DATA_HOST_PATH"), &capacity);
   if (!LiveBroker(guest)) return;
   WireReply reply;
-  reply.Put<int32_t>(status);
-  if (status == 0) {
-    reply.Put<uint64_t>(available.QuadPart);
-    reply.Put<uint64_t>(total.QuadPart);
-    reply.Put<uint64_t>(free.QuadPart);
+  reply.Put<int32_t>(-error);
+  if (error == 0) {
+    reply.Put<uint64_t>(capacity.available_bytes);
+    reply.Put<uint64_t>(capacity.total_bytes);
+    reply.Put<uint64_t>(capacity.free_bytes);
   }
   if (WriteMessage(pipe, reply)) WaitRecordClient(pipe, false);
 }
@@ -3249,7 +3306,9 @@ void ServeFileRecordLock(HANDLE pipe, In in, bool close) {
   if (!close) {
     locks::LinuxFlock result{};
     int error = locks::BrokerDescriptorFcntl(file.get(), caller, command, input, &result);
-    if (error) locks::diagnostics::Report(locks::diagnostics::Phase::kBrokerEngine, error);
+    // A conflict (EAGAIN) is an answer, not a failure: protected waits poll
+    // with nonblocking requests and must not exhaust the bounded receipts.
+    if (error && error != EAGAIN) locks::diagnostics::Report(locks::diagnostics::Phase::kBrokerEngine, error);
     file.reset();
     return complete(error, command == 5 || command == 36 ? &result : nullptr);
   }
@@ -5920,7 +5979,10 @@ void ServeNetwork(HANDLE pipe, In in, bool query, const ProtectedIdentity& prote
   uint32_t version = 0;
   const auto caller = NetworkIdentity(pipe, protected_peer);
   if (!caller.process || !in.Get(&version) || version != wire::kVersion) return;
-  LoopbackApplicationLane lane(caller.installation);
+  gesher::loopback_relay::Request request{};
+  if (!query && (!in.Get(&request) || in.p != in.end)) return;
+  LoopbackApplicationLane lane(caller.installation,
+      !query && request.reserved == gesher::loopback_relay::kLocalRequest);
   if (!lane.admitted) return;
   if (query) {
     if (in.p != in.end) return;
@@ -5939,8 +6001,6 @@ void ServeNetwork(HANDLE pipe, In in, bool query, const ProtectedIdentity& prote
     }
     return;
   }
-  gesher::loopback_relay::Request request{};
-  if (!in.Get(&request) || in.p != in.end) return;
   const auto grants = gesher::network_broker::ReadGrants(caller.process);
   const bool stream = request.reserved != gesher::loopback_relay::kDatagramRequest;
 #ifdef GESHER_PROTECTED_BINDER

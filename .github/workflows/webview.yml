@@ -17,6 +17,7 @@ on:
     paths:
       - 'compat/webview/**'
       - 'probes/webview/**'
+      - 'tests/native/webview_process_failure_test.cc'
       - 'cmake/webview2_sdk.cmake'
       - '.github/workflows/webview.yml'
   workflow_dispatch:
@@ -77,7 +78,7 @@ jobs:
           grep -E 'error|undefined|FAILED' probe-build.log | head -120 || true
           {
             echo "### WebView2 probes"
-            for exe in webview2_probe webview2_probe_dll; do
+            for exe in webview2_probe webview2_probe_dll webview_process_failure_test; do
               if [[ -f out-webview/$exe.exe ]]; then echo "- $exe.exe built"; else echo "- **$exe.exe failed**"; fi
             done
             echo
@@ -86,6 +87,7 @@ jobs:
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
           test -f out-webview/webview2_probe_dll.exe
+          test -f out-webview/webview_process_failure_test.exe
 
       - name: Build native origin admission and its inert negative control
         run: |
@@ -201,8 +203,12 @@ jobs:
           python3 tools/ci/artifact_receipt.py --name framework --producer "framework" --producer-suffix --destination ci-suppliers/framework
           python3 tools/surface/assemble-artifacts.py --source ci-suppliers/framework --destination fw --ledger ci-owners-fw.json --owner framework
 
+      # Signed: the package job's installed WebView failure gate installs it on the
+      # protected device, which starts only apps whose signers it verified.
       - name: Build webapp.apk
         if: inputs.apk
+        env:
+          SIGN_TEST_APK: '1'
         run: |
           mkdir -p fw-classes/classes fw-classes/coremod
           (cd fw-classes/classes && unzip -q ../framework-classes.zip)
@@ -259,6 +265,22 @@ jobs:
             if ($p.ExitCode -ne 0) { Write-Host "FAIL  $exe exit $($p.ExitCode)"; $code = 1 }
           }
           exit $code
+
+      # Real process failures of the production Host on the installed runtime:
+      # a missing executable, a timeout or any failed check fails the job.
+      - name: Real WebView2 process failures
+        shell: pwsh
+        run: |
+          $exe = 'dist/webview_process_failure_test.exe'
+          if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { throw 'webview_process_failure_test.exe is missing' }
+          $data = Join-Path $env:RUNNER_TEMP 'webview-process-failure'
+          $p = Start-Process $exe -ArgumentList "`"$data`"" -NoNewWindow -PassThru `
+            -RedirectStandardOutput webview_process_failure.log -RedirectStandardError webview_process_failure.err
+          $done = $p.WaitForExit(300000)
+          if (-not $done) { $p.Kill($true); $p.WaitForExit() }
+          Get-Content webview_process_failure.log, webview_process_failure.err -ErrorAction SilentlyContinue | Out-Host
+          if (-not $done) { throw 'webview_process_failure_test timed out' }
+          if ($p.ExitCode -ne 0) { throw "webview_process_failure_test failed: $($p.ExitCode)" }
 
       - name: Native WebView COM gates
         shell: pwsh

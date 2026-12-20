@@ -61,7 +61,9 @@
 #include "system_linker.h"
 #include "mapped_file_name.h"
 
+#include <gesher/canonical_file_name.h>
 #include <gesher/process_name.h>
+#include <gesher/storage_policy.h>
 #include <gesher/ptrace_state.h>
 // The fork set (gesher/fork.h); absent where a host test compiles this file alone.
 #if __has_include(<gesher/fork.h>)
@@ -648,6 +650,34 @@ std::string MappedFile(void* address) {
       if (QueryDosDeviceW(drive, target, MAX_PATH) == 0) continue;
       result.push_back({target, drive});
     }
+    // DOS-device enumeration may be unavailable in a lowbox, leaving
+    // mapped files with raw NT names when no pair was discovered above. For
+    // a volume with no drive yet, use a drive this process can prove from a
+    // file it already holds under a DOS name: its executable (named by the
+    // kernel, not by the guest environment) and its own data directory (from
+    // the frozen launch identity, which does not wait for the protected route
+    // to be configured). The proof reopens the drive-relative name and requires
+    // the same file identity (canonical_file_name.h); a volume that cannot be
+    // proven keeps its NT name, never a guessed drive.
+    std::vector<std::wstring> anchors;
+    std::wstring executable(32768, L'\0');
+    const DWORD executable_length = GetModuleFileNameW(nullptr, executable.data(),
+                                                       static_cast<DWORD>(executable.size()));
+    if (executable_length != 0 && executable_length < executable.size()) {
+      executable.resize(executable_length);
+      anchors.push_back(std::move(executable));
+    }
+    if (std::wstring data = ExternalStorageAppDataDirectory(); !data.empty()) {
+      anchors.push_back(std::move(data));
+    }
+    for (const std::wstring& anchor : anchors) {
+      std::wstring device, drive;
+      if (!canonical_file_name::ProvenVolumeDriveForPath(anchor, &device, &drive)) continue;
+      const bool known = std::any_of(result.begin(), result.end(), [&](const DriveMapping& dm) {
+        return _wcsicmp(dm.target.c_str(), device.c_str()) == 0;
+      });
+      if (!known) result.push_back({std::move(device), std::move(drive)});
+    }
     return result;
   }();
   for (const auto& dm : drives) {
@@ -656,13 +686,22 @@ std::string MappedFile(void* address) {
       std::wstring windows = dm.drive + path.substr(t);
       // Gesher's ELF loader, by its Android name (system_linker.h).
       if (system_linker::IsFile(windows)) return system_linker::kPath;
-      // GetMappedFileNameW returns the long name even if mmap opened an 8.3
-      // alias. Native ART symbol resolvers commonly scan maps with sscanf's
-      // %s (ADR 0086), so a space in the Windows profile hides libart.so from
-      // them. Prefer the file's real, whitespace-free alias when one exists.
-      // Keep the long name if short names are unavailable: never invent a
-      // pathname that callers could not open. map_files uses this name too.
+      // Native ART symbol resolvers commonly scan maps with sscanf's %s
+      // (ADR 0086), so a space in a Windows directory hides libart.so from
+      // them. map_files uses the name chosen here too.
       if (windows.find_first_of(L" \t\r\n\v\f") != std::wstring::npos) {
+        // A protected app's data root ("Gesher Protected Android") always
+        // has a space, and its token can neither list nor open the folders
+        // above its own data. Its code cache, where the stand-in libart.so
+        // is (ADR 0098), has a whitespace-free name of its own that opens
+        // the same path (code_cache_alias.h).
+        std::string alias;
+        if (CodeCacheAliasName(LinuxPath(windows.c_str()), &alias)) return alias;
+        // Elsewhere (a Windows profile with a space): GetMappedFileNameW
+        // returns the long name even if mmap opened an 8.3 alias. Prefer the
+        // file's real, whitespace-free alias when one exists. Keep the long
+        // name if short names are unavailable: never invent a pathname that
+        // callers could not open.
         // Keep the basename: resolvers also match names longer than 8.3,
         // such as libdexfile.so, which must not become LIBDEX~1.SO.
         const size_t slash = windows.find_last_of(L'\\');

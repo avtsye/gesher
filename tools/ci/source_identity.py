@@ -51,7 +51,8 @@ def source_identity(env, event=None, checkout_parents=None):
     # cat-file retains parents even when checkout used fetch-depth: 1.
     if checkout_parents is None:
         assert subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip() == checkout, 'Checkout SHA mismatch'
-        headers = subprocess.check_output(['git', 'cat-file', '-p', checkout], text=True).split('\n\n', 1)[0]
+        raw_headers = subprocess.check_output(['git', 'cat-file', '-p', checkout])
+        headers = raw_headers.split(b'\n\n', 1)[0].decode('ascii')
         checkout_parents = tuple(line[7:] for line in headers.splitlines() if line.startswith('parent '))
     parents = tuple(checkout_parents)
     detail = f'checkout={checkout}, payload_base={base}, head={head}, parents={parents}'

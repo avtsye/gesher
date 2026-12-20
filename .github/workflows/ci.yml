@@ -3995,7 +3995,7 @@ jobs:
   # Current selected TCP role; historical canonical red remains separately preserved.
   compile:
     needs: [plan, source-identity]
-    if: ${{ needs.plan.result == 'success' && contains(fromJSON(needs.plan.outputs.selected || '[]'), 'compile') }}
+    if: ${{ needs.plan.result == 'success' && contains(fromJSON(needs.plan.outputs.selected || '[]'), 'compile') && (github.repository == 'gesher-runtime/gesher' || github.event_name == 'workflow_dispatch') }}
     name: compile-${{ matrix.supplier }}
     strategy:
       fail-fast: false
@@ -4140,7 +4140,7 @@ jobs:
           retention-days: 14
   linux-reference:
     needs: [plan, source-identity]
-    if: ${{ needs.plan.result == 'success' && contains(fromJSON(needs.plan.outputs.selected || '[]'), 'linux-reference') }}
+    if: ${{ needs.plan.result == 'success' && contains(fromJSON(needs.plan.outputs.selected || '[]'), 'linux-reference') && (github.repository == 'gesher-runtime/gesher' || github.event_name == 'workflow_dispatch') }}
     env:
       GH_TOKEN: ${{ github.token }}
       TCP_EVIDENCE_SCOPE: ${{ github.repository == 'gesher-runtime/gesher' && 'canonical' || 'fork-diagnostic' }}
@@ -4166,7 +4166,7 @@ jobs:
           timeout 20 /tmp/tcp-priority-reference
   supplier-correlation:
     needs: [plan, source-identity, build, compile]
-    if: ${{ needs.plan.result == 'success' && contains(fromJSON(needs.plan.outputs.selected || '[]'), 'supplier-correlation') }}
+    if: ${{ needs.plan.result == 'success' && contains(fromJSON(needs.plan.outputs.selected || '[]'), 'supplier-correlation') && (github.repository == 'gesher-runtime/gesher' || github.event_name == 'workflow_dispatch') }}
     runs-on: ubuntu-24.04
     # +61 minutes: a quota-exhausted GitHub read may wait up to 61 minutes for the
     # published hourly reset instead of failing the job.
@@ -4204,7 +4204,7 @@ jobs:
           python3 tools/toolchain/coherent_supplier_correlation.py "${args[@]}"
   windows:
     needs: [plan, source-identity, compile, linux-reference, supplier-correlation]
-    if: ${{ needs.plan.result == 'success' && contains(fromJSON(needs.plan.outputs.selected || '[]'), 'windows') }}
+    if: ${{ needs.plan.result == 'success' && contains(fromJSON(needs.plan.outputs.selected || '[]'), 'windows') && (github.repository == 'gesher-runtime/gesher' || github.event_name == 'workflow_dispatch') }}
     strategy:
       fail-fast: false
       matrix:
